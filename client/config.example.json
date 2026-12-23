@@ -1,0 +1,5 @@
+{
+  "url": "wss://relay.example.com/__pi_relay/connect",
+  "token": "replace-with-the-same-TOKEN-as-the-server",
+  "localPort": 8799
+}

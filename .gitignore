@@ -1,0 +1,8 @@
+node_modules/
+config.json
+.env
+*.log
+*.log.*
+certs/
+acme/
+.DS_Store
