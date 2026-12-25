@@ -28,7 +28,11 @@ const TLS_KEY = env.TLS_KEY || '/opt/pi-relay/certs/key.pem';
 const REDIRECT_HTTP = env.REDIRECT_HTTP !== '0';
 const tlsReady = existsSync(TLS_CERT) && existsSync(TLS_KEY);
 
-if (TOKEN.length < 32) { console.error('[pi-relay] ERROR: TOKEN is not set or too short'); process.exit(1); }
+if (TOKEN.length < 32) { console.error('[pi-relay] ERROR: TOKEN is not set or too short (set a random secret of 32+ chars in .env)'); process.exit(1); }
+if (!ALLOWED_HOSTS.length && env.ALLOW_ANY_HOST !== '1') {
+  console.error('[pi-relay] ERROR: ALLOWED_HOSTS is empty; list the host name(s) users open in .env, or set ALLOW_ANY_HOST=1 to accept any Host');
+  process.exit(1);
+}
 
 const clients = new Map();        // id -> { id, ws, isAlive }
 const pending = new Map();        // requestId -> { res, timer, clientId }
@@ -109,14 +113,26 @@ function serveAcme(req, res) {
   return true;
 }
 
+function isLoopback(req) {
+  const ip = req.socket.remoteAddress ?? '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+/** The health check (loopback only): whether the relay is up, how many tunnel clients are connected, its uptime. */
+function health(req, res) {
+  if (!isLoopback(req)) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, clients: clients.size, tls: tlsReady, uptime: process.uptime() | 0 }));
+}
+
 function handleRequest(req, res) {
   const url = req.url ?? '/';
   if (url === HEALTH_PATH) {
-    const ip = req.socket.remoteAddress ?? '';
-    if (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, clients: clients.size, uptime: process.uptime() | 0 }));
-    } else { res.writeHead(404); res.end(); }
+    health(req, res);
     return;
   }
   if (!hostOk(req.headers.host)) {
@@ -139,6 +155,7 @@ function handleRequest(req, res) {
 
 const httpServer = createServer((req, res) => {
   if (serveAcme(req, res)) return;
+  if ((req.url ?? '/') === HEALTH_PATH) return health(req, res);
   if (tlsReady && REDIRECT_HTTP) {
     const hostname = String(req.headers.host || '').replace(/:\d+$/, '');
     res.writeHead(308, { location: 'https://' + hostname + (req.url ?? '/') });
@@ -156,7 +173,13 @@ if (tlsReady) {
   });
   httpsServer.on('tlsClientError', () => {});
   httpsServer.on('error', err => console.error('[pi-relay] https error: ' + err.message));
+  httpsServer.on('clientError', (_err, socket) => {
+    try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch { socket.destroy(); }
+  });
 }
+httpServer.on('clientError', (_err, socket) => {
+  try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch { socket.destroy(); }
+});
 
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 * 1024 });
 
@@ -219,6 +242,10 @@ function cleanupClient(id, code) {
 }
 
 function handleClientMessage(client, msg) {
+  if (msg.type === 'ping') {
+    send(client.ws, { type: 'pong' });
+    return;
+  }
   if (msg.type === 'response-start') {
     const p = pending.get(msg.requestId); if (!p) return;
     clearTimeout(p.timer); p.timer = null;
@@ -302,6 +329,7 @@ wss.on('connection', (ws, req) => {
   console.log('[pi-relay] client connected id=' + id + ' ip=' + req.socket.remoteAddress + ' total=' + clients.size);
   ws.on('pong', () => { client.isAlive = true; });
   ws.on('message', raw => {
+    client.isAlive = true;
     let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
     try { handleClientMessage(client, msg); } catch (e) { console.error('[pi-relay] message error: ' + e.message); }
   });
@@ -321,4 +349,21 @@ setInterval(() => {
 httpServer.on('error', err => { console.error('[pi-relay] server error: ' + err.message); process.exit(1); });
 httpServer.listen(PORT, '0.0.0.0', () => console.log('[pi-relay] listening on :' + PORT + ' hosts=' + (ALLOWED_HOSTS.join(',') || '(any)') + (tlsReady ? ' (http -> https redirect)' : ' (no tls cert yet, plain relay)')));
 if (httpsServer) httpsServer.listen(443, '0.0.0.0', () => console.log('[pi-relay] listening https on :443'));
-['SIGTERM', 'SIGINT'].forEach(sig => process.on(sig, () => { try { httpServer.close(); } catch {} try { if (httpsServer) httpsServer.close(); } catch {} process.exit(0); }));
+
+// A bug in one request must not leave a half-dead process: log it and let systemd restart us.
+process.on('uncaughtException', err => { console.error('[pi-relay] uncaughtException: ' + (err && err.stack ? err.stack : err)); process.exit(1); });
+process.on('unhandledRejection', err => { console.error('[pi-relay] unhandledRejection: ' + (err && err.stack ? err.stack : err)); process.exit(1); });
+
+let stopping = false;
+function shutdown(sig) {
+  if (stopping) return;
+  stopping = true;
+  console.log('[pi-relay] ' + sig + ', shutting down');
+  try { httpServer.close(); } catch {}
+  try { if (httpsServer) httpsServer.close(); } catch {}
+  for (const client of clients.values()) {
+    try { client.ws.terminate(); } catch {}
+  }
+  setTimeout(() => process.exit(0), 100).unref();
+}
+['SIGTERM', 'SIGINT'].forEach(sig => process.on(sig, () => shutdown(sig)));
